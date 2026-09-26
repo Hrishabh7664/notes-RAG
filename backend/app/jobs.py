@@ -33,11 +33,17 @@ def run(document_id: int, job_id: int):
                 chunk.summary = summarize(chunk.source_text)
                 db.commit()
             job.progress = int(position / total * 70); document.progress = job.progress; job.message = f"Summarizing chunk {position}/{total}"; db.commit()
-        job.message = "Creating local search index"; db.commit()
-        index_document(db, document_id)
         output = settings.storage_dir / "output" / f"document-{document_id}.pdf"
         build_study_pdf(document, list(document.chunks), output)
-        job.progress = document.progress = 100; job.status = document.status = "complete"; job.message = "Study PDF ready"; db.commit()
+        job.progress = document.progress = 90; job.message = "Study PDF ready; creating search index"; db.commit()
+        try:
+            index_document(db, document_id)
+            job.message = "Study PDF and search index ready"
+        except Exception as exc:
+            # Notes are still useful when local embedding dependencies fail.
+            # Keep the generated PDF available and surface the degraded mode.
+            job.message = f"Study PDF ready; search index unavailable: {exc}"
+        job.progress = document.progress = 100; job.status = document.status = "complete"; db.commit()
     except Exception as exc:
         job.status = document.status = "failed"; job.error = str(exc); job.message = "Processing failed"; db.commit()
     finally:
