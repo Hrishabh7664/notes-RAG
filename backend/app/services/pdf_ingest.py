@@ -39,16 +39,16 @@ def _extract_section(text: str) -> str:
     if not lines:
         return "Untitled Section"
 
-    pattern = re.compile(r"^(?:[0-9]+(?:\.[0-9]+)*\b|Chapter\b|Section\b|[A-Z])", re.IGNORECASE)
-
-    for line in lines[:5]:
-        if len(line) < 80 and pattern.search(line):
-            # Clean up trailing punctuation if any
-            clean_line = line.strip("#-* ")
-            if clean_line and (clean_line[0].isupper() or clean_line[0].isdigit()):
-                return clean_line
+    first_line = lines[0].strip("#-* ")
+    if len(first_line) < 80:
+        pattern = re.compile(r"^(?:[0-9]+(?:\.[0-9]+)*\b|Chapter\b|Section\b|[A-Z])")
+        if pattern.search(first_line):
+            return first_line
 
     return "Untitled Section"
+
+
+_section = _extract_section
 
 
 def extract_pages(path: str) -> list[Page]:

@@ -49,7 +49,11 @@ def retrieve(
     if not indexed:
         return []
 
-    query_vec = embed_one(query)
+    try:
+        query_vec = embed_one(query)
+    except Exception as exc:
+        logger.warning("Query embedding generation failed: %s", exc)
+        return []
     scored: list[tuple[Chunk, float]] = []
 
     for chunk in indexed:
