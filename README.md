@@ -1,92 +1,151 @@
-# Local Study Material Generator
+# Lumen Study (Local Study Material Generator)
 
-A privacy-first desktop-ready study assistant for turning books/PDFs into structured study notes and professionally formatted PDFs. The core workflow is local: FastAPI, PostgreSQL/pgvector, Sentence Transformers, Ollama, PyMuPDF, and ReportLab. Internet is only needed for future YouTube ingestion.
+A privacy-first, desktop-ready study assistant and RAG engine that turns textbooks and lecture PDFs into structured study notes and professionally styled 2-column A4 booklets.
 
-## MVP status
+All processing runs **100% locally on your machine**:
+- **FastAPI** web framework with Pydantic v2 schemas and background jobs
+- **Ollama** (`qwen2.5:3b`) for structured academic summarization
+- **Sentence Transformers** (`all-MiniLM-L6-v2`) for local 384-dimensional vector embeddings
+- **PyMuPDF** (`pymupdf`) for page-aware extraction
+- **ReportLab** for professional 2-column A4 booklet compilation
+- **React + TypeScript + Vite** modern web user interface
 
-The current MVP supports:
+No document contents, prompts, or embeddings are ever sent to cloud AI providers.
 
-- PDF upload with page-aware extraction and incremental chunking
-- chapter/section-aware hierarchical summarization through Ollama
-- local embeddings and grounded RAG question answering
-- generated study-book PDFs with cover, contents, headings, callouts, source references, and page numbers
-- resumable background jobs, cached intermediate summaries, and progress reporting
-- a React UI shell organized around Books, YouTube, Generated Notes, Study Library, and Ask AI
+---
 
-YouTube ingestion, visual frame selection, flashcards, MCQs, browser extension, and packaged Electron/Tauri delivery are intentionally isolated as the next modules; the API already has a source abstraction so they can be added without changing the summarizer or renderer.
+## Architecture
 
-## Quick start
+```mermaid
+flowchart TD
+    User([User / Browser UI]) -->|Upload PDF| API[FastAPI Backend: backend/app/main.py]
+    API -->|Enqueue Task| Jobs[Background Job Worker: backend/app/jobs.py]
 
-### 1. Local services
+    subgraph Pipeline [Four-Stage Processing Pipeline]
+        Jobs -->|Stage 1: 5%| Ingest[PDF Ingestion: backend/app/services/pdf_ingest.py]
+        Ingest -->|Sliding Window| Chunks[Page-Aware Chunks]
+        
+        Chunks -->|Stage 2: 5-85%| Ollama[Local LLM Notes: backend/app/services/ollama.py]
+        
+        Chunks -->|Stage 3: 90%| Embed[Vector Indexing: backend/app/services/embeddings.py]
+        
+        Ollama -->|Stage 4: 100%| Render[ReportLab Booklet: backend/app/services/render_pdf.py]
+    end
 
-```bash
-docker compose up -d db
-python -m venv .venv
-# Windows: .venv\\Scripts\\activate
-pip install -r backend/requirements.txt
-copy .env.example .env
+    Jobs -->|Persist Data| DB[(Database: SQLite / PostgreSQL)]
+    Render -->|Output PDF| Storage[data/output/document-{id}.pdf]
+
+    User -->|Ask Question| API
+    API -->|Vector Similarity| RAG[Grounded RAG Engine: backend/app/services/rag.py]
+    RAG <--> DB
+    RAG -->|Strict Grounding Prompt| Ollama
+    Ollama -->|Page-Grounded Citations| User
 ```
 
-Install [Ollama](https://ollama.com), then pull a small model:
+---
 
+## Quick Start
+
+### 1. Prerequisites
+- Python 3.10+
+- Node.js 18+
+- [Ollama](https://ollama.com) installed locally
+
+Pull the default study model:
 ```bash
 ollama pull qwen2.5:3b
 ```
 
-For CPU-only machines, use a quantized 3B model. For 16 GB RAM or a modest GPU, a 7B/8B quantized model usually gives better notes. The embedding model downloads once and then runs locally; set `EMBEDDING_MODEL` to a locally cached Sentence Transformer if the machine must be fully offline from first launch.
-
-### 2. Start the API
-
+### 2. Backend Setup
 ```bash
-uvicorn app.main:app --app-dir backend --reload
+# Clone and enter repo
+git clone https://github.com/Hrishabh7664/notes-RAG.git
+cd notes-RAG
+
+# Create virtual environment
+python -m venv .venv
+# Windows: .venv\Scripts\activate
+# Linux/macOS: source .venv/bin/activate
+
+pip install -r backend/requirements.txt
+copy .env.example .env   # On Linux/macOS: cp .env.example .env
 ```
 
-Open `http://localhost:8000/docs` for the API or start the frontend:
+### 3. Run Development Servers
 
+**Using Makefile:**
+```bash
+# Run tests
+make test
+
+# Start backend (http://localhost:8000)
+make dev-backend
+
+# Start frontend (http://localhost:5173)
+make dev-frontend
+```
+
+**Or manually:**
+
+Terminal 1 (Backend):
+```bash
+uvicorn app.main:app --app-dir backend --reload --port 8000
+```
+
+Terminal 2 (Frontend):
 ```bash
 cd frontend
 npm install
 npm run dev
 ```
 
-The frontend expects the API at `http://localhost:8000`.
+Open `http://localhost:5173` to access the Lumen Study web application. Interactive API docs are available at `http://localhost:8000/docs`.
 
-### 3. Generate notes
+---
 
-Upload a PDF from the Books screen. The API returns a job id. Poll `/api/jobs/{id}` until it is complete, then download `/api/documents/{document_id}/notes.pdf`. Ask questions through `/api/ask` with the document id or across the whole local library.
+## Configuration Settings
 
-## Configuration
+Settings are managed in [backend/app/config.py](file:///c:/Users/hrishabh/githubmy/RAG/backend/app/config.py) and can be customized via `.env`:
 
-Copy `.env.example` to `.env`. Important settings:
+| Setting | Default Value | Description |
+|---|---|---|
+| `DATABASE_URL` | `sqlite:///./study_materials.db` | Database connection string (SQLite or PostgreSQL) |
+| `OLLAMA_HOST` | `http://localhost:11434` | Local Ollama API daemon URL |
+| `OLLAMA_MODEL` | `qwen2.5:3b` | Local LLM model for academic summarization |
+| `EMBEDDING_MODEL` | `sentence-transformers/all-MiniLM-L6-v2` | Local embedding model |
+| `CHUNK_SIZE` | `1800` | Target sliding window character size |
+| `CHUNK_OVERLAP` | `250` | Overlap character length across chunks |
+| `RAG_TOP_K` | `6` | Number of chunks retrieved during Q&A |
+| `DATA_DIR` | `./data` | Directory for uploads, cache, and generated PDFs |
+| `OUTPUT_DIR` | `./data/output` | Destination path for generated PDF booklets |
+| `MAX_WORKERS` | `2` | Worker pool threads for background tasks |
 
-- `DATABASE_URL`: PostgreSQL URL; pgvector is enabled by the Docker image.
-- `OLLAMA_BASE_URL` / `OLLAMA_MODEL`: local LLM endpoint and selected model.
-- `EMBEDDING_MODEL`: Sentence Transformers model name or local path.
-- `CHUNK_SIZE` and `CHUNK_OVERLAP`: resource-conscious chunking controls.
-- `STORAGE_DIR`: local-only location for uploads, caches, and generated PDFs.
+---
 
-For a zero-service development fallback, set `DATABASE_URL=sqlite:///./study_materials.db`; vector search then uses cosine similarity in Python. PostgreSQL + pgvector is recommended for the intended multi-document library.
+## Offline-Safe Graceful Degradation
 
-## Architecture
+Lumen Study is engineered to operate seamlessly even when local AI dependencies are unavailable:
+1. **Ollama Offline**: If the local Ollama daemon is offline or uninstalled, ingestion does not crash. The pipeline falls back to using raw source text excerpts, builds the study booklet PDF, and marks the job `complete` with a degraded warning.
+2. **Embeddings Unavailable**: If vector embedding fails, the study booklet is still generated and downloadable, while semantic search is cleanly disabled.
+3. **Crash Recovery**: If the server process restarts mid-job, interrupted jobs left in `processing` state are automatically detected and marked `failed` on reboot (`interrupted by restart`).
 
-```text
-PDF / future YouTube source
-        |
- ingestion -> pages -> sections -> chunks -> chunk summaries
-                                      |             |
-                                  embeddings    cached summaries
-                                      |             v
-                              local vector RAG -> final study book PDF
-```
+---
 
-The backend is split into ingestion, chunking, LLM, embeddings, retrieval, rendering, and jobs modules. AI-generated content is stored separately from source text and every answer includes page references when available.
-
-## Privacy and limitations
-
-No document or prompt is sent to a cloud AI provider. Ollama and Sentence Transformers run on the desktop. YouTube support will necessarily fetch public transcript/video data when implemented. PDF extraction is text-first in this MVP; scanned PDFs need OCR and diagram extraction is a planned extension. Large jobs are processed page/chunk by page/chunk and persist after each stage so a restart can resume.
-
-## Tests
+## Running Automated Tests
 
 ```bash
-pytest -q
+# Run all unit and integration tests
+PYTHONPATH=backend pytest -v backend/tests -o cache_dir=.pytest_cache_local
 ```
+
+Test coverage includes:
+- `test_chunking.py`: Page-boundary preservation, overlap correctness, and heuristic section detection.
+- `test_rag.py`: Cosine ranking, grounding prompt construction, and citation parsing.
+- `test_ollama.py`: JSON parsing fallbacks, timeout retries with backoff, and availability checks.
+- `test_endpoints.py`: Upload $\rightarrow$ job execution $\rightarrow$ notes.pdf generation and `/api/ask` grounded Q&A.
+
+---
+
+## License
+
+MIT License. See [LICENSE](file:///c:/Users/hrishabh/githubmy/RAG/LICENSE) for details.
