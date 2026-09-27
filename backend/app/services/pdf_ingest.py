@@ -3,7 +3,7 @@ import logging
 import re
 from dataclasses import dataclass
 from typing import Any
-import fitz  # type: ignore[import-untyped]
+import pymupdf as fitz  # type: ignore[import-untyped]
 from sqlalchemy.orm import Session
 from ..config import settings
 from ..models import Document, Chunk
