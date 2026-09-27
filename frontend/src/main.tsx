@@ -1,10 +1,10 @@
-import React, { useEffect, useMemo, useState, useCallback, DragEvent } from 'react';
+import React, { useEffect, useMemo, useState, useCallback, useRef } from 'react';
 import { createRoot } from 'react-dom/client';
 import './style.css';
 
 const API = 'http://localhost:8000';
 
-type Tab = 'Books' | 'YouTube' | 'Generated Notes' | 'Study Library' | 'Ask AI';
+type Tab = 'Books' | 'Generated Notes' | 'Study Library' | 'Ask AI' | 'YouTube';
 
 interface DocSummary {
   id: string;
@@ -34,7 +34,7 @@ interface AskResponse {
   grounded: boolean;
 }
 
-interface HealthStatus {
+interface HealthInfo {
   status: string;
   local: boolean;
   model: string;
@@ -45,20 +45,16 @@ interface HealthStatus {
 function App() {
   const [tab, setTab] = useState<Tab>('Books');
   const [docs, setDocs] = useState<DocSummary[]>([]);
-  const [health, setHealth] = useState<HealthStatus | null>(null);
-  const [selectedNoteDocId, setSelectedNoteDocId] = useState<string | null>(null);
-
-  // Ask AI state
-  const [question, setQuestion] = useState('');
-  const [askDocId, setAskDocId] = useState<string>('all');
+  const [selectedDocId, setSelectedDocId] = useState<string>('');
+  const [previewDocId, setPreviewDocId] = useState<string>('');
+  const [previewPage, setPreviewPage] = useState<number>(1);
+  const [question, setQuestion] = useState<string>('');
+  const [askTargetDocId, setAskTargetDocId] = useState<string>('all');
   const [answer, setAnswer] = useState<AskResponse | null>(null);
-  const [asking, setAsking] = useState(false);
-  const [askError, setAskError] = useState('');
-
-  // Upload state
-  const [uploading, setUploading] = useState(false);
-  const [uploadError, setUploadError] = useState('');
-  const [isDragOver, setIsDragOver] = useState(false);
+  const [busy, setBusy] = useState<boolean>(false);
+  const [uploadError, setUploadError] = useState<string>('');
+  const [isDragging, setIsDragging] = useState<boolean>(false);
+  const [health, setHealth] = useState<HealthInfo | null>(null);
 
   // Load documents
   const loadDocs = useCallback(async () => {
@@ -69,140 +65,151 @@ function App() {
         setDocs(data);
       }
     } catch {
-      // API may be temporarily unavailable
+      // Offline or server starting
     }
   }, []);
 
-  // Load system health
-  const loadHealth = useCallback(async () => {
+  // Health check
+  const checkHealth = useCallback(async () => {
     try {
       const res = await fetch(`${API}/api/health`);
       if (res.ok) {
-        const data: HealthStatus = await res.json();
+        const data: HealthInfo = await res.json();
         setHealth(data);
       }
     } catch {
-      // Service offline
+      setHealth(null);
     }
   }, []);
 
   useEffect(() => {
     loadDocs();
-    loadHealth();
-  }, [loadDocs, loadHealth]);
+    checkHealth();
+  }, [loadDocs, checkHealth]);
 
-  // Polling loop: 1.5s interval while any job is in 'queued' or 'processing', stops when all terminal
+  // Adaptive polling: 1.5s interval while any job is in queued or processing; stops when terminal
+  const hasActiveJobs = useMemo(() => {
+    return docs.some((d) => d.status === 'queued' || d.status === 'processing');
+  }, [docs]);
+
   useEffect(() => {
-    const hasActiveJobs = docs.some(d => d.status === 'queued' || d.status === 'processing');
-    if (!hasActiveJobs) {
-      return;
-    }
-
-    const intervalId = window.setInterval(() => {
+    if (!hasActiveJobs) return;
+    const interval = setInterval(() => {
       loadDocs();
     }, 1500);
+    return () => clearInterval(interval);
+  }, [hasActiveJobs, loadDocs]);
 
-    return () => window.clearInterval(intervalId);
-  }, [docs, loadDocs]);
+  const completedDocs = useMemo(() => docs.filter((d) => d.status === 'complete'), [docs]);
 
-  const completedDocs = useMemo(() => docs.filter(d => d.status === 'complete'), [docs]);
-
-  // Set default selected document for Generated Notes tab
+  // Set default preview doc
   useEffect(() => {
-    if (!selectedNoteDocId && completedDocs.length > 0) {
-      setSelectedNoteDocId(completedDocs[0].id);
+    if (completedDocs.length > 0 && !previewDocId) {
+      setPreviewDocId(completedDocs[0].id);
     }
-  }, [completedDocs, selectedNoteDocId]);
+  }, [completedDocs, previewDocId]);
 
-  // Upload handler for File object
-  const processUpload = async (file: File) => {
+  // File upload handler
+  const handleFileUpload = async (file: File) => {
     if (!file.name.toLowerCase().endsWith('.pdf')) {
       setUploadError('Only PDF files are supported.');
       return;
     }
-    setUploading(true);
+    setBusy(true);
     setUploadError('');
+    const fd = new FormData();
+    fd.append('file', file);
 
     try {
-      const formData = new FormData();
-      formData.append('file', file);
       const res = await fetch(`${API}/api/documents/upload`, {
         method: 'POST',
-        body: formData,
+        body: fd,
       });
-
       if (!res.ok) {
-        const errData = await res.json().catch(() => ({ detail: 'Upload failed' }));
-        setUploadError(errData.detail || 'Upload failed. Please check the PDF file.');
+        const err = await res.json().catch(() => ({ detail: 'Upload failed' }));
+        setUploadError(err.detail || 'Upload failed.');
       } else {
         await loadDocs();
       }
     } catch {
-      setUploadError('Could not reach backend API at ' + API);
+      setUploadError('Network error during upload. Ensure backend is running.');
     } finally {
-      setUploading(false);
+      setBusy(false);
     }
   };
 
-  const handleFileInput = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const onFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (file) {
-      await processUpload(file);
+      handleFileUpload(file);
+      e.target.value = '';
     }
-    e.target.value = '';
   };
 
-  const handleDragOver = (e: DragEvent<HTMLDivElement>) => {
+  const handleDragOver = (e: React.DragEvent) => {
     e.preventDefault();
-    setIsDragOver(true);
+    setIsDragging(true);
   };
 
-  const handleDragLeave = (e: DragEvent<HTMLDivElement>) => {
+  const handleDragLeave = (e: React.DragEvent) => {
     e.preventDefault();
-    setIsDragOver(false);
+    setIsDragging(false);
   };
 
-  const handleDrop = async (e: DragEvent<HTMLDivElement>) => {
+  const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
-    setIsDragOver(false);
+    setIsDragging(false);
     const file = e.dataTransfer.files?.[0];
     if (file) {
-      await processUpload(file);
+      handleFileUpload(file);
     }
   };
 
   // Ask AI handler
   const handleAsk = async () => {
     if (!question.trim()) return;
-    setAsking(true);
-    setAskError('');
+    setBusy(true);
     setAnswer(null);
 
-    try {
-      const payload: { question: string; document_id?: string } = {
-        question: question.trim(),
-      };
-      if (askDocId !== 'all') {
-        payload.document_id = askDocId;
-      }
+    const payload = {
+      question: question.trim(),
+      document_id: askTargetDocId === 'all' ? null : askTargetDocId,
+    };
 
+    try {
       const res = await fetch(`${API}/api/ask`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-
-      if (!res.ok) {
-        throw new Error('Failed to retrieve response');
+      if (res.ok) {
+        const data: AskResponse = await res.json();
+        setAnswer(data);
+      } else {
+        const err = await res.json().catch(() => ({ detail: 'Query failed' }));
+        setAnswer({
+          answer: `Error: ${err.detail || 'Failed to generate answer'}`,
+          sources: [],
+          citations: [],
+          grounded: false,
+        });
       }
-
-      const data: AskResponse = await res.json();
-      setAnswer(data);
     } catch {
-      setAskError('Error querying local RAG assistant. Please ensure the backend is running.');
+      setAnswer({
+        answer: 'Failed to contact local RAG backend. Verify API service is running.',
+        sources: [],
+        citations: [],
+        grounded: false,
+      });
     } finally {
-      setAsking(false);
+      setBusy(false);
     }
+  };
+
+  const openPdfAtPage = (docId: string, pageNum: number) => {
+    setPreviewDocId(docId);
+    setPreviewPage(pageNum);
+    setTab('Generated Notes');
   };
 
   const navButton = (name: Tab, icon: string) => (
@@ -210,7 +217,6 @@ function App() {
       className={tab === name ? 'nav active' : 'nav'}
       onClick={() => setTab(name)}
       key={name}
-      type="button"
     >
       <span className="nav-icon">{icon}</span>
       <span>{name}</span>
@@ -224,15 +230,13 @@ function App() {
           <span>✦</span> Lumen Study
         </div>
         <p className="privacy">LOCAL-FIRST · 100% PRIVATE</p>
-        <nav className="nav-group">
-          {navButton('Books', '▣')}
-          {navButton('YouTube', '▶')}
-          {navButton('Generated Notes', '▤')}
-          {navButton('Study Library', '▥')}
-          {navButton('Ask AI', '⌕')}
-        </nav>
+        {navButton('Books', '▣')}
+        {navButton('Generated Notes', '▤')}
+        {navButton('Study Library', '▥')}
+        {navButton('Ask AI', '⌕')}
+        {navButton('YouTube', '▶')}
         <div className="side-foot">
-          Documents, models, and embeddings run locally on your device.
+          Sources, embeddings, and inference remain entirely on this device.
         </div>
       </aside>
 
@@ -242,84 +246,75 @@ function App() {
             <div className="eyebrow">PERSONAL KNOWLEDGE WORKSPACE</div>
             <h1>{tab}</h1>
           </div>
-          <div className="status-group">
-            <div className="status">
-              <i className={health?.ollama_online ? 'indicator-online' : 'indicator-offline'} />
-              {health?.ollama_online
-                ? `Ollama online (${health.model})`
-                : 'Ollama offline (excerpt mode)'}
+          <div className="status-badges">
+            <div className={`status ${health?.ollama_online ? 'online' : 'offline'}`}>
+              <i />
+              {health?.ollama_online ? `Ollama (${health.model})` : 'Ollama offline (degraded)'}
             </div>
-            <div className="status">
-              <i className={health?.embeddings_ready ? 'indicator-online' : 'indicator-offline'} />
+            <div className={`status ${health?.embeddings_ready ? 'online' : 'offline'}`}>
+              <i />
               {health?.embeddings_ready ? 'Embeddings ready' : 'Embeddings unavailable'}
             </div>
           </div>
         </header>
 
-        {/* Tab 1: Books (Upload & Active Pipeline) */}
+        {/* Tab 1: Books */}
         {tab === 'Books' && (
-          <section className="tab-books">
+          <section>
             <div
-              className={`dropzone ${isDragOver ? 'drag-over' : ''}`}
+              className={`dropzone ${isDragging ? 'dragging' : ''}`}
               onDragOver={handleDragOver}
               onDragLeave={handleDragLeave}
               onDrop={handleDrop}
             >
-              <div className="dropzone-text">
-                <h2>Turn any book or PDF into structured study notes.</h2>
+              <div className="hero-content">
+                <h2>Turn textbooks and lectures into compact study notes.</h2>
                 <p>
-                  Drag and drop a PDF textbook or lecture notes here, or browse from your device.
-                  Lumen will extract, summarize, and format a compact 2-column study booklet.
+                  Drag and drop a PDF here, or browse files. Lumen will extract page boundaries,
+                  generate structured summaries, create search embeddings, and compile a 2-column A4 study booklet.
                 </p>
+                <label className="upload">
+                  {busy ? 'Uploading…' : '＋ Browse PDF'}
+                  <input type="file" accept="application/pdf" onChange={onFileInputChange} disabled={busy} />
+                </label>
               </div>
-              <label className="upload">
-                {uploading ? 'Processing upload…' : '＋ Browse PDF'}
-                <input
-                  type="file"
-                  accept="application/pdf"
-                  onChange={handleFileInput}
-                  disabled={uploading}
-                />
-              </label>
             </div>
 
-            {uploadError && <div className="error-banner">{uploadError}</div>}
+            {uploadError && <div className="alert error">{uploadError}</div>}
 
-            <h3>Uploaded Books & Processing Jobs</h3>
+            <h3>Active & Recent Books</h3>
             <div className="cards">
               {docs.length > 0 ? (
                 docs.map((d) => (
                   <div className="card" key={d.id}>
                     <div className="book-icon">▤</div>
                     <div className="card-main">
-                      <div className="card-header">
+                      <div className="card-header-row">
                         <strong>{d.title}</strong>
                         <span className={`chip chip-${d.status}`}>{d.status}</span>
                       </div>
                       <small>
-                        {d.source_type.toUpperCase()} • {d.page_count} pages •{' '}
+                        {d.page_count > 0 ? `${d.page_count} pages · ` : ''}
                         {new Date(d.created_at).toLocaleDateString()}
                       </small>
-                      {d.status === 'processing' && (
-                        <div className="progress-section">
+                      {(d.status === 'processing' || d.status === 'queued') && (
+                        <div className="progress-container">
                           <div className="bar">
-                            <span style={{ width: `${d.progress}%` }} />
+                            <span style={{ width: `${Math.max(5, d.progress)}%` }} />
                           </div>
-                          <small className="progress-text">Progress: {d.progress}%</small>
+                          <small className="progress-label">
+                            {d.status === 'processing' ? `Processing ${d.progress}%` : 'Queued…'}
+                          </small>
                         </div>
                       )}
-                      {d.warning && <small className="warning-text">⚠ {d.warning}</small>}
-                      {d.status === 'failed' && (
-                        <small className="error-text">Processing failed</small>
-                      )}
+                      {d.warning && <small className="warning-text">⚠️ {d.warning}</small>}
                     </div>
                     {d.status === 'complete' && (
                       <div className="card-actions">
                         <button
-                          type="button"
                           className="secondary small-button"
                           onClick={() => {
-                            setSelectedNoteDocId(d.id);
+                            setPreviewDocId(d.id);
                             setTab('Generated Notes');
                           }}
                         >
@@ -338,70 +333,61 @@ function App() {
                   </div>
                 ))
               ) : (
-                <div className="empty">
-                  No sources added yet. Drop your first textbook PDF above to begin.
-                </div>
+                <div className="empty">No study books uploaded yet. Drag and drop a PDF to begin.</div>
               )}
             </div>
           </section>
         )}
 
-        {/* Tab 2: Generated Notes (Interactive PDF Preview & Download) */}
+        {/* Tab 2: Generated Notes */}
         {tab === 'Generated Notes' && (
-          <section className="tab-notes">
-            {completedDocs.length > 0 ? (
-              <div className="notes-view">
-                <div className="notes-sidebar">
-                  <h3>Completed Study Notes</h3>
-                  <div className="doc-selector-list">
-                    {completedDocs.map((doc) => (
-                      <button
-                        type="button"
-                        key={doc.id}
-                        className={`doc-selector-item ${selectedNoteDocId === doc.id ? 'active' : ''}`}
-                        onClick={() => setSelectedNoteDocId(doc.id)}
-                      >
-                        <strong>{doc.title}</strong>
-                        <small>{doc.page_count} source pages</small>
-                      </button>
+          <section className="notes-section">
+            <div className="notes-header">
+              <div>
+                <p className="eyebrow">READY TO STUDY</p>
+                <h2>Study Booklet Preview</h2>
+              </div>
+              {completedDocs.length > 0 && (
+                <div className="notes-controls">
+                  <select
+                    value={previewDocId}
+                    onChange={(e) => {
+                      setPreviewDocId(e.target.value);
+                      setPreviewPage(1);
+                    }}
+                    className="doc-selector"
+                  >
+                    {completedDocs.map((d) => (
+                      <option key={d.id} value={d.id}>
+                        {d.title}
+                      </option>
                     ))}
-                  </div>
+                  </select>
+                  <a
+                    className="primary"
+                    href={`${API}/api/documents/${previewDocId}/notes.pdf`}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    Download Booklet PDF ↗
+                  </a>
                 </div>
+              )}
+            </div>
 
-                <div className="notes-viewer">
-                  {selectedNoteDocId && (
-                    <>
-                      <div className="viewer-toolbar">
-                        <span>
-                          Viewing Study Booklet:{' '}
-                          <strong>
-                            {completedDocs.find((d) => d.id === selectedNoteDocId)?.title}
-                          </strong>
-                        </span>
-                        <a
-                          className="primary small-button"
-                          href={`${API}/api/documents/${selectedNoteDocId}/notes.pdf`}
-                          download
-                          target="_blank"
-                          rel="noreferrer"
-                        >
-                          Download PDF ↗
-                        </a>
-                      </div>
-                      <iframe
-                        className="pdf-preview-frame"
-                        src={`${API}/api/documents/${selectedNoteDocId}/notes.pdf`}
-                        title="Study Notes Preview"
-                      />
-                    </>
-                  )}
-                </div>
+            {completedDocs.length > 0 && previewDocId ? (
+              <div className="preview-container">
+                <iframe
+                  title="Study Booklet PDF"
+                  src={`${API}/api/documents/${previewDocId}/notes.pdf#page=${previewPage}`}
+                  className="pdf-iframe"
+                />
               </div>
             ) : (
               <div className="empty">
-                <strong>No study notes generated yet</strong>
-                <p>Upload a PDF in Books. Once processing finishes, your booklet will appear here.</p>
-                <button type="button" className="primary" onClick={() => setTab('Books')}>
+                <strong>No completed notes available</strong>
+                <p>Upload a PDF under the Books tab. When generation is complete, preview it here.</p>
+                <button className="primary" onClick={() => setTab('Books')}>
                   Go to Books
                 </button>
               </div>
@@ -409,163 +395,141 @@ function App() {
           </section>
         )}
 
-        {/* Tab 3: Study Library (Complete Table View) */}
+        {/* Tab 3: Study Library */}
         {tab === 'Study Library' && (
-          <section className="tab-library">
-            <p className="eyebrow">ALL YOUR LOCAL SOURCES</p>
+          <section>
+            <p className="eyebrow">ALL LOCAL SOURCES</p>
             <h2>Study Library</h2>
             <p className="intro">
-              {docs.length} source{docs.length === 1 ? '' : 's'} indexed in your local library.
+              {docs.length} source{docs.length === 1 ? '' : 's'} managed locally on this machine.
             </p>
 
             {docs.length > 0 ? (
-              <table className="library-table">
-                <thead>
-                  <tr>
-                    <th>Title</th>
-                    <th>Status</th>
-                    <th>Pages</th>
-                    <th>Created</th>
-                    <th>Actions</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {docs.map((doc) => (
-                    <tr key={doc.id}>
-                      <td className="doc-title-cell">
-                        <strong>{doc.title}</strong>
-                        {doc.warning && <small className="warning-text">⚠ {doc.warning}</small>}
-                      </td>
-                      <td>
-                        <span className={`chip chip-${doc.status}`}>{doc.status}</span>
-                      </td>
-                      <td>{doc.page_count > 0 ? `${doc.page_count} pages` : '—'}</td>
-                      <td>{new Date(doc.created_at).toLocaleDateString()}</td>
-                      <td>
-                        {doc.status === 'complete' ? (
-                          <div className="table-actions">
-                            <button
-                              type="button"
-                              className="link-button"
-                              onClick={() => {
-                                setSelectedNoteDocId(doc.id);
-                                setTab('Generated Notes');
-                              }}
-                            >
-                              Open Preview
-                            </button>
-                            <span>•</span>
-                            <a
-                              href={`${API}/api/documents/${doc.id}/notes.pdf`}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="link-button"
-                            >
-                              Download
-                            </a>
-                          </div>
-                        ) : (
-                          <span className="muted">{doc.status}</span>
-                        )}
-                      </td>
+              <div className="library-table-wrapper">
+                <table className="library-table">
+                  <thead>
+                    <tr>
+                      <th>Title</th>
+                      <th>Status</th>
+                      <th>Pages</th>
+                      <th>Created</th>
+                      <th>Study Notes</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody>
+                    {docs.map((d) => (
+                      <tr key={d.id}>
+                        <td className="title-cell">
+                          <strong>{d.title}</strong>
+                          {d.warning && <div className="warning-text">⚠️ {d.warning}</div>}
+                        </td>
+                        <td>
+                          <span className={`chip chip-${d.status}`}>{d.status}</span>
+                        </td>
+                        <td>{d.page_count || '—'}</td>
+                        <td>{new Date(d.created_at).toLocaleDateString()}</td>
+                        <td>
+                          {d.status === 'complete' ? (
+                            <div className="table-actions">
+                              <button
+                                className="link-button"
+                                onClick={() => {
+                                  setPreviewDocId(d.id);
+                                  setTab('Generated Notes');
+                                }}
+                              >
+                                View Notes
+                              </button>
+                              <span>·</span>
+                              <a
+                                href={`${API}/api/documents/${d.id}/notes.pdf`}
+                                target="_blank"
+                                rel="noreferrer"
+                              >
+                                Download PDF
+                              </a>
+                            </div>
+                          ) : (
+                            <span className="muted">{d.status}</span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             ) : (
-              <div className="empty">Your library is currently empty.</div>
+              <div className="empty">Your library is empty. Upload your first textbook in Books.</div>
             )}
           </section>
         )}
 
-        {/* Tab 4: Ask AI (Semantic Search & Grounded Citations) */}
+        {/* Tab 4: Ask AI */}
         {tab === 'Ask AI' && (
-          <section className="tab-ask">
-            <p className="eyebrow">GROUNDED IN YOUR LOCAL SOURCES</p>
+          <section className="ask-section">
+            <p className="eyebrow">STRICTLY GROUNDED RAG SEARCH</p>
             <h2>Ask Your Sources</h2>
-            <p className="intro">
-              Queries are answered strictly using retrieved material from your local documents.
-              Every claim includes traceable page citations.
+            <p>
+              Queries are matched by vector similarity. Answers are synthesized exclusively from source chunks
+              and cite exact page ranges.
             </p>
 
-            <div className="ask-controls">
-              <label className="scope-select-label">
-                Scope:
-                <select
-                  value={askDocId}
-                  onChange={(e) => setAskDocId(e.target.value)}
-                  className="scope-dropdown"
-                >
-                  <option value="all">Entire Library (All Documents)</option>
-                  {completedDocs.map((doc) => (
-                    <option key={doc.id} value={doc.id}>
-                      {doc.title}
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <textarea
-                value={question}
-                onChange={(e) => setQuestion(e.target.value)}
-                placeholder="Ask anything covered in your notes (e.g., 'What are the core definitions and formulas explained in chapter 2?')..."
-                rows={4}
-              />
-
-              <div className="ask-button-bar">
-                <button
-                  type="button"
-                  className="primary"
-                  onClick={handleAsk}
-                  disabled={asking || !question.trim()}
-                >
-                  {asking ? 'Thinking locally…' : 'Ask Locally'}
-                </button>
-              </div>
+            <div className="ask-filter-row">
+              <label htmlFor="ask-scope-select">Search Scope:</label>
+              <select
+                id="ask-scope-select"
+                value={askTargetDocId}
+                onChange={(e) => setAskTargetDocId(e.target.value)}
+                className="scope-select"
+              >
+                <option value="all">Entire Study Library ({docs.length} sources)</option>
+                {docs.map((d) => (
+                  <option key={d.id} value={d.id}>
+                    {d.title} ({d.status})
+                  </option>
+                ))}
+              </select>
             </div>
 
-            {askError && <div className="error-banner">{askError}</div>}
+            <textarea
+              value={question}
+              onChange={(e) => setQuestion(e.target.value)}
+              placeholder="e.g. What is the fundamental difference between mitosis and meiosis?"
+              rows={4}
+            />
+
+            <div className="ask-actions">
+              <button className="primary" onClick={handleAsk} disabled={busy || !question.trim()}>
+                {busy ? 'Synthesizing local answer…' : 'Ask Locally'}
+              </button>
+            </div>
 
             {answer && (
               <div className="answer-card">
                 <div className="answer-header">
                   <h3>Answer</h3>
-                  <span
-                    className={`grounded-badge ${answer.grounded ? 'badge-grounded' : 'badge-unsupported'}`}
-                  >
-                    {answer.grounded ? '✓ Grounded in sources' : 'ℹ Unsupported'}
-                  </span>
+                  {answer.grounded ? (
+                    <span className="chip chip-grounded">✓ Grounded Context</span>
+                  ) : (
+                    <span className="chip chip-ungrounded">Not Covered</span>
+                  )}
                 </div>
 
-                <div className="answer-body">{answer.answer}</div>
+                <div className="answer-text">{answer.answer}</div>
 
-                {answer.citations.length > 0 && (
-                  <div className="citations-list">
-                    <strong>Page Citations:</strong>
+                {answer.sources && answer.sources.length > 0 && (
+                  <div className="sources-block">
+                    <strong>Source Evidence & Citations:</strong>
                     <div className="citation-chips">
-                      {answer.citations.map((cite, i) => (
-                        <span key={i} className="citation-chip">
-                          {cite}
-                        </span>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                {answer.sources.length > 0 && (
-                  <div className="sources-breakdown">
-                    <h4>Retrieved Evidence Sources</h4>
-                    <div className="evidence-grid">
-                      {answer.sources.map((src) => (
-                        <div key={src.chunk_id} className="evidence-card">
-                          <div className="evidence-head">
-                            <span className="evidence-section">{src.section}</span>
-                            <span className="evidence-page">Pages {src.pages}</span>
-                          </div>
-                          <small className="evidence-score">
-                            Relevance: {(src.score * 100).toFixed(1)}%
-                          </small>
-                        </div>
+                      {answer.sources.map((s, idx) => (
+                        <button
+                          key={idx}
+                          className="citation-chip"
+                          onClick={() => openPdfAtPage(s.document_id, s.page_start)}
+                          title={`Click to open document at page ${s.page_start} in booklet preview`}
+                        >
+                          📖 {s.section} (Pages {s.pages})
+                        </button>
                       ))}
                     </div>
                   </div>
@@ -575,26 +539,30 @@ function App() {
           </section>
         )}
 
-        {/* Tab 5: YouTube Ingestion Placeholder */}
+        {/* Tab 5: YouTube (Placeholder with future architecture comment) */}
         {tab === 'YouTube' && (
           <section className="coming">
-            {/* 
-              TODO: Future module - fetch timestamped YouTube transcripts, extract key frames,
-              and generate synchronized lecture study notes without cloud APIs.
+            {/*
+              TODO: YouTube Timestamped Ingestion Module
+              Architecture Plan:
+              1. Ingest YouTube URL via yt-dlp or public transcript APIs.
+              2. Parse timestamped subtitle chunks ({ timestamp_start, timestamp_end, text }).
+              3. Summarize with Ollama preserving timestamp citations [04:15 - 06:20].
+              4. Generate multi-modal video study notes with ReportLab booklet format.
             */}
             <div className="spark">▶</div>
-            <h2>YouTube Video Ingestion (Coming Soon)</h2>
+            <h2>YouTube Video Ingestion</h2>
             <p>
-              This local MVP focuses on textbook & lecture PDFs. The source abstraction layer is
-              designed to support automated timestamped transcript fetching and video frame extraction.
+              This planned module will fetch video transcripts, create timestamped lecture notes, and support
+              visual frame capture.
             </p>
-            <button type="button" className="disabled-control" disabled>
-              Paste YouTube URL (Coming Soon)
-            </button>
-            <p className="muted">
-              For now, download any lecture notes or transcripts as a PDF and upload them in the
-              Books tab.
-            </p>
+            <div className="coming-box">
+              <input type="text" placeholder="https://www.youtube.com/watch?v=..." disabled className="disabled-input" />
+              <button disabled className="disabled-control">
+                Ingest Lecture (Coming Soon)
+              </button>
+            </div>
+            <p className="muted">Currently, please upload textbook/lecture PDFs via the Books tab.</p>
           </section>
         )}
       </main>
@@ -602,7 +570,4 @@ function App() {
   );
 }
 
-const rootElement = document.getElementById('root');
-if (rootElement) {
-  createRoot(rootElement).render(<App />);
-}
+createRoot(document.getElementById('root')!).render(<App />);
