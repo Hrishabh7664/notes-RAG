@@ -180,6 +180,39 @@ def _caption_file_priority(path: Path) -> tuple[int, int, str]:
     return language_priority, format_priority, path.name
 
 
+def _select_english_track(info: dict[str, Any]) -> tuple[str, str] | None:
+    """Select one English track, preferring creator and original captions over translations."""
+    manual = info.get("subtitles") or {}
+    automatic = info.get("automatic_captions") or {}
+
+    def rank(language: str) -> tuple[int, str]:
+        normalized = language.lower()
+        if normalized == "en":
+            return 0, normalized
+        if normalized == "en-orig":
+            return 1, normalized
+        if normalized.startswith("en-") and normalized.endswith("-orig"):
+            return 2, normalized
+        if normalized.startswith("en-"):
+            return 3, normalized
+        return 9, normalized
+
+    manual_languages = sorted(
+        (str(language) for language in manual if str(language).lower() == "en" or str(language).lower().startswith("en-")),
+        key=rank,
+    )
+    if manual_languages:
+        return manual_languages[0], "manual"
+
+    automatic_languages = sorted(
+        (str(language) for language in automatic if str(language).lower() == "en" or str(language).lower().startswith("en-")),
+        key=rank,
+    )
+    if automatic_languages:
+        return automatic_languages[0], "automatic"
+    return None
+
+
 class _YtDlpLogger:
     """Forward yt-dlp diagnostics to the application's logger."""
     def debug(self, message: str) -> None:
@@ -243,14 +276,31 @@ def _summarize_job(job_id: str, url: str) -> None:
             # Python installs include yt-dlp-ejs through the [default] extra;
             # this lets yt-dlp refresh the solver if its bundled copy is absent.
             "remote_components": ["ejs:github"],
+            "sleep_interval_requests": 2.0,
+            "sleep_interval_subtitles": 2.0,
             "noplaylist": True,
         }
         options.update(_javascript_runtime_options())
         _set_job(job_id, status="processing", progress=8, message="Downloading available captions")
         with YoutubeDL(options) as downloader:
-            info = downloader.extract_info(url, download=True)
+            info = downloader.extract_info(url, download=False)
             if not info:
                 raise ValueError("yt-dlp could not read this video.")
+            selected_track = _select_english_track(info)
+            if not selected_track:
+                raise ValueError("No English captions are available for this video.")
+            language, track_type = selected_track
+            # Request a single exact language. Broad en.* matching can trigger several
+            # requests, including translated tracks that YouTube rate-limits more often.
+            downloader.params.update({
+                "subtitleslangs": [f"^{re.escape(language)}$"],
+                "writesubtitles": track_type == "manual",
+                "writeautomaticsub": track_type == "automatic",
+                "sleep_interval_subtitles": 60.0 if track_type == "automatic" and not language.lower().endswith("-orig") else 2.0,
+            })
+            if track_type == "automatic" and not language.lower().endswith("-orig"):
+                _set_job(job_id, message="Waiting before fetching translated captions to reduce YouTube rate limits")
+            downloader.process_ie_result(info, download=True)
             info = downloader.sanitize_info(info)
 
         supported_extensions = {".vtt", ".json3", ".srv3", ".ttml", ".xml", ".srt"}
@@ -321,7 +371,13 @@ def _summarize_job(job_id: str, url: str) -> None:
         )
     except Exception as exc:
         logger.exception("YouTube lecture processing failed for job %s", job_id)
-        _set_job(job_id, status="failed", progress=0, message=str(exc))
+        message = str(exc)
+        if "HTTP Error 429" in message or "Too Many Requests" in message:
+            message = (
+                "YouTube rate-limited the caption request (HTTP 429). Wait a few minutes and retry. "
+                "Creator captions or original-language captions are less likely to be rate-limited."
+            )
+        _set_job(job_id, status="failed", progress=0, message=message)
 
 
 def start_youtube_job(url: str) -> dict[str, Any]:
