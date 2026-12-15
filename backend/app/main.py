@@ -50,6 +50,7 @@ class HealthResponse(BaseModel):
 class LocalModel(BaseModel):
     name: str
     size: int | None = None
+    vision: bool = False
 
 
 class LocalModelsResponse(BaseModel):

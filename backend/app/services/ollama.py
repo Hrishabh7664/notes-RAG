@@ -3,11 +3,13 @@ import json
 import logging
 import re
 import time
+import base64
 from typing import Any
 import httpx
 from ..config import settings
 
 logger = logging.getLogger(__name__)
+_VISION_MODEL_CACHE: dict[str, bool] = {}
 _WORD_PATTERN = re.compile(r"\b[\w]+(?:['’][\w]+)*\b", re.UNICODE)
 
 
@@ -95,7 +97,11 @@ def list_available_models() -> list[dict[str, Any]]:
                 details = show.get("details", {})
                 can_generate = str(details.get("family", "")).lower() != "bert"
             if can_generate:
-                available.append({"name": name, "size": tag.get("size")})
+                available.append({
+                    "name": name,
+                    "size": tag.get("size"),
+                    "vision": isinstance(capabilities, list) and "vision" in capabilities,
+                })
         except (httpx.HTTPError, ValueError, TypeError) as exc:
             logger.warning("Could not inspect local Ollama model %s: %s", name, exc)
     return available
@@ -144,6 +150,45 @@ def generate(prompt: str, system: str | None = None) -> str:
             raise
 
     raise RuntimeError("Failed to generate response from Ollama")
+
+
+def describe_pdf_figure(image_bytes: bytes) -> str | None:
+    """Describe a PDF figure with the selected local model when it supports vision."""
+    base_url = settings.ollama_host.rstrip("/")
+    try:
+        model_name = settings.ollama_model
+        supports_vision = _VISION_MODEL_CACHE.get(model_name)
+        if supports_vision is None:
+            show = httpx.post(
+                f"{base_url}/api/show", json={"model": model_name}, timeout=8.0
+            )
+            show.raise_for_status()
+            capabilities = show.json().get("capabilities", [])
+            supports_vision = isinstance(capabilities, list) and "vision" in capabilities
+            _VISION_MODEL_CACHE[model_name] = supports_vision
+        if not supports_vision:
+            return None
+        response = httpx.post(
+            f"{base_url}/api/generate",
+            json={
+                "model": model_name,
+                "prompt": (
+                    "Describe this educational PDF figure for study notes. Identify its topic, labels, "
+                    "relationships, steps, and any visible values. Be concise, factual, and do not guess. "
+                    "If it is decorative or unreadable, say so briefly."
+                ),
+                "images": [base64.b64encode(image_bytes).decode("ascii")],
+                "stream": False,
+                "options": {"temperature": 0.1},
+            },
+            timeout=120.0,
+        )
+        response.raise_for_status()
+        description = str(response.json().get("response", "")).strip()
+        return description[:1200] or None
+    except (httpx.HTTPError, ValueError, TypeError) as exc:
+        logger.info("PDF figure vision analysis unavailable: %s", exc)
+        return None
 
 
 def _parse_study_notes(raw_output: str) -> dict[str, Any] | None:

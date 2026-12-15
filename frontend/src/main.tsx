@@ -68,6 +68,7 @@ interface HealthInfo {
 interface LocalModel {
   name: string;
   size: number | null;
+  vision?: boolean;
 }
 
 interface LocalModelsInfo {
@@ -402,14 +403,14 @@ function App() {
           </div>
           <div className="status-badges">
             <div className="model-picker">
-              <label htmlFor="local-model-select">Text model</label>
+              <label htmlFor="local-model-select">Local model</label>
               <select
                 id="local-model-select"
                 aria-label="Choose a local text model"
                 value={health?.model ?? ''}
                 onChange={(event) => void handleModelChange(event.target.value)}
                 disabled={!health?.ollama_online || modelBusy || !availableModels.length}
-                title={modelError || 'Select an installed Ollama text-generation model'}
+                title={modelError || 'Vision models can interpret diagrams and images in uploaded PDFs'}
               >
                 {health?.model && !availableModels.some((model) => model.name === health.model) && (
                   <option value={health.model}>{health.model} (unavailable)</option>
@@ -417,10 +418,11 @@ function App() {
                 {!availableModels.length && <option value={health?.model ?? ''}>No local models found</option>}
                 {availableModels.map((model) => (
                   <option key={model.name} value={model.name}>
-                    {model.name}{model.size ? ` · ${(model.size / 1024 ** 3).toFixed(1)} GB` : ''}
+                    {model.name}{model.vision ? ' (Vision)' : ''}{model.size ? ` · ${(model.size / 1024 ** 3).toFixed(1)} GB` : ''}
                   </option>
                 ))}
               </select>
+              <small className="model-picker-message">Vision models can describe PDF figures in your notes.</small>
               {modelBusy && <small className="model-picker-message">Switching model…</small>}
               {modelError && <small className="model-picker-error" role="alert">{modelError}</small>}
             </div>

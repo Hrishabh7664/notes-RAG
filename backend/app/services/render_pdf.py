@@ -19,7 +19,9 @@ from reportlab.platypus import (  # type: ignore[import-untyped]
     KeepTogether,
     Table,
     TableStyle,
+    Image,
 )
+from ..config import settings
 from ..models import Document, Chunk
 
 logger = logging.getLogger(__name__)
@@ -125,6 +127,15 @@ def render(document: Document, chunks: list[Chunk], output_path: Path) -> None:
             spaceAfter=4,
         ))
         styles.add(ParagraphStyle(
+            name="FigureCaption",
+            parent=styles["Normal"],
+            fontSize=7,
+            leading=9,
+            textColor=colors.HexColor("#64748B"),
+            alignment=TA_CENTER,
+            spaceAfter=4,
+        ))
+        styles.add(ParagraphStyle(
             name="BodyStudy",
             parent=styles["Normal"],
             fontSize=8,
@@ -222,6 +233,14 @@ def render(document: Document, chunks: list[Chunk], output_path: Path) -> None:
         story.append(PageBreak())
 
         # 3. Body Chunks in 2-Column Format
+        visual_dir = settings.data_dir / "cache" / "pdf-visuals" / document.id
+        try:
+            visual_manifest = json.loads((visual_dir / "visuals.json").read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, TypeError):
+            visual_manifest = []
+        if not isinstance(visual_manifest, list):
+            visual_manifest = []
+        rendered_visuals: set[str] = set()
         for chunk in chunks:
             elements: list[Any] = []
 
@@ -241,6 +260,30 @@ def render(document: Document, chunks: list[Chunk], output_path: Path) -> None:
             # Clean formatting markers
             clean_summary = _safe(summary_content.replace("**", ""))
             elements.append(Paragraph(clean_summary, styles["BodyStudy"]))
+
+            # Include extracted source figures next to the notes they illustrate.
+            # Each figure appears once even when adjacent text chunks overlap pages.
+            for visual in visual_manifest:
+                try:
+                    page_number = int(visual.get("page", "0"))
+                    filename = str(visual.get("file", ""))
+                    image_path = visual_dir / filename
+                    if not filename or filename in rendered_visuals or not (chunk.page_start <= page_number <= chunk.page_end):
+                        continue
+                    if not image_path.is_file() or image_path.parent != visual_dir:
+                        continue
+                    figure = Image(str(image_path))
+                    figure._restrictSize(column_width - 8 * mm, 58 * mm)
+                    elements.append(Spacer(1, 1 * mm))
+                    elements.append(figure)
+                    caption = f"Figure from page {page_number}"
+                    description = str(visual.get("description", "")).strip()
+                    if description:
+                        caption += f" — {description[:220]}"
+                    elements.append(Paragraph(_safe(caption), styles["FigureCaption"]))
+                    rendered_visuals.add(filename)
+                except (ValueError, OSError, TypeError) as exc:
+                    logger.debug("Skipping extracted PDF figure: %s", exc)
 
             # Sub-blocks: definitions, formulas, terminology, examples
             defs_str = _format_list_field(chunk.definitions)
