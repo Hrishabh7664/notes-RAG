@@ -1,5 +1,6 @@
 """Retrieval-Augmented Generation (RAG) query and grounding service."""
 import logging
+import math
 import re
 from typing import Any
 from sqlalchemy import select
@@ -12,6 +13,41 @@ from .ollama import generate
 logger = logging.getLogger(__name__)
 
 NOT_COVERED_FALLBACK = "The provided material does not cover this."
+_STOP_WORDS = {
+    "about", "after", "again", "also", "and", "any", "are", "because", "been", "before", "being",
+    "between", "but", "can", "could", "did", "does", "for", "from", "have", "how", "into", "its",
+    "just", "more", "most", "not", "our", "out", "over", "same", "some", "such", "than", "that",
+    "the", "their", "them", "then", "there", "these", "they", "this", "those", "through", "under",
+    "what", "when", "where", "which", "while", "with", "would", "your",
+}
+
+
+def _lexical_retrieve(query: str, chunks: list[Chunk], top_k: int) -> list[tuple[Chunk, float]]:
+    """Provide local keyword search when vector embeddings are unavailable."""
+    def tokenize(text: str) -> list[str]:
+        return [term for term in re.findall(r"[a-z0-9]{2,}", text.lower()) if term not in _STOP_WORDS]
+
+    query_terms = set(tokenize(query))
+    if not query_terms or not chunks:
+        return []
+    tokenized = [(chunk, tokenize(chunk.source_text)) for chunk in chunks]
+    document_frequency = {
+        term: sum(1 for _, terms in tokenized if term in set(terms))
+        for term in query_terms
+    }
+    scored: list[tuple[Chunk, float]] = []
+    total = len(tokenized)
+    for chunk, terms in tokenized:
+        term_counts = {term: terms.count(term) for term in query_terms if term in terms}
+        if not term_counts:
+            continue
+        score = sum(
+            (count / (count + 1.2)) * math.log(1 + total / (1 + document_frequency[term]))
+            for term, count in term_counts.items()
+        )
+        scored.append((chunk, score))
+    scored.sort(key=lambda item: item[1], reverse=True)
+    return scored[:top_k]
 
 
 def index_document(db: Session, document_id: str) -> None:
@@ -47,13 +83,13 @@ def retrieve(
     """
     indexed = [c for c in chunks if c.embedding_json]
     if not indexed:
-        return []
+        return _lexical_retrieve(query, chunks, top_k)
 
     try:
         query_vec = embed_one(query)
     except Exception as exc:
         logger.warning("Query embedding generation failed: %s", exc)
-        return []
+        return _lexical_retrieve(query, chunks, top_k)
     scored: list[tuple[Chunk, float]] = []
 
     for chunk in indexed:
@@ -86,7 +122,11 @@ def extract_citations(text: str) -> list[str]:
     return [match.group(0) for match in pattern.finditer(text)]
 
 
-def answer(query: str, retrieved: list[tuple[Chunk, float]]) -> str:
+def answer(
+    query: str,
+    retrieved: list[tuple[Chunk, float]],
+    history: list[dict[str, str]] | None = None,
+) -> str:
     """
     Synthesize a strictly grounded answer from retrieved chunks using local LLM.
     Strictly instructs model to say 'The provided material does not cover this.'
@@ -106,15 +146,23 @@ def answer(query: str, retrieved: list[tuple[Chunk, float]]) -> str:
 
     context = "\n\n".join(context_blocks)
 
+    recent_history = (history or [])[-6:]
+    conversation = "\n".join(
+        f"{turn['role'].upper()}: {turn['content'][:1200]}"
+        for turn in recent_history
+        if turn.get("role") in {"user", "assistant"} and turn.get("content", "").strip()
+    )
     system_prompt = (
         "You are a rigorous, academic study assistant. "
-        "Answer the question using ONLY the provided CONTEXT. "
+        "Answer the latest question using ONLY the provided CONTEXT. The conversation history may be used "
+        "only to understand follow-up references; it is not a source of facts. "
         f"If the answer is not supported by the context, respond exactly: '{NOT_COVERED_FALLBACK}' "
         "Never fabricate citations. Always cite page ranges like [Pages 2-3]."
     )
 
     prompt = (
         f"CONTEXT:\n{context}\n\n"
+        f"RECENT CONVERSATION (for follow-up references only):\n{conversation or '(new conversation)'}\n\n"
         f"QUESTION: {query}\n\n"
         "GROUNDED ANSWER:"
     )
@@ -133,10 +181,16 @@ def answer_question(
     db: Session,
     question: str,
     document_id: str | None = None,
+    history: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     """End-to-end question answering pipeline returning grounded answer and sources."""
-    retrieved = retrieve_from_db(db, query=question, document_id=document_id, top_k=settings.rag_top_k)
-    response_text = answer(query=question, retrieved=retrieved)
+    prior_user_questions = [
+        turn["content"] for turn in (history or [])[-4:]
+        if turn.get("role") == "user" and turn.get("content", "").strip()
+    ]
+    retrieval_query = " ".join(prior_user_questions[-1:] + [question])
+    retrieved = retrieve_from_db(db, query=retrieval_query, document_id=document_id, top_k=settings.rag_top_k)
+    response_text = answer(query=question, retrieved=retrieved, history=history)
     citations = extract_citations(response_text)
 
     sources = [

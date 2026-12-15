@@ -5,10 +5,14 @@ A privacy-first, desktop-ready study assistant and RAG engine that turns textboo
 All processing runs **100% locally on your machine**:
 - **FastAPI** web framework with Pydantic v2 schemas and background jobs
 - **Ollama** (`qwen2.5:3b`) for structured academic summarization
-- **Sentence Transformers** (`all-MiniLM-L6-v2`) for local 384-dimensional vector embeddings
+- **Ollama** (`all-minilm`) for local 384-dimensional vector embeddings
+- Switch between installed text-generation models in the app; the selected model is saved locally
 - **PyMuPDF** (`pymupdf`) for page-aware extraction
 - **ReportLab** for professional 2-column A4 booklet compilation
+- **yt-dlp** for caption-only YouTube lecture ingestion, with local timestamped summaries
 - **React + TypeScript + Vite** modern web user interface
+
+Generated study-note text is capped at one quarter of the source word count. YouTube caption processing requires a supported JavaScript runtime for yt-dlp, such as Node.js 22+ or Deno 2.3+.
 
 No document contents, prompts, or embeddings are ever sent to cloud AI providers.
 
@@ -47,7 +51,7 @@ flowchart TD
 ## Quick Start
 
 ### 1. Prerequisites
-- Python 3.10+
+- Python 3.11+
 - Node.js 18+
 - [Ollama](https://ollama.com) installed locally
 
@@ -112,7 +116,7 @@ Settings are managed in [backend/app/config.py](file:///c:/Users/hrishabh/github
 | `DATABASE_URL` | `sqlite:///./study_materials.db` | Database connection string (SQLite or PostgreSQL) |
 | `OLLAMA_HOST` | `http://localhost:11434` | Local Ollama API daemon URL |
 | `OLLAMA_MODEL` | `qwen2.5:3b` | Local LLM model for academic summarization |
-| `EMBEDDING_MODEL` | `sentence-transformers/all-MiniLM-L6-v2` | Local embedding model |
+| `EMBEDDING_MODEL` | `all-minilm` | Local Ollama embedding model; pull it with `ollama pull all-minilm` |
 | `CHUNK_SIZE` | `1800` | Target sliding window character size |
 | `CHUNK_OVERLAP` | `250` | Overlap character length across chunks |
 | `RAG_TOP_K` | `6` | Number of chunks retrieved during Q&A |

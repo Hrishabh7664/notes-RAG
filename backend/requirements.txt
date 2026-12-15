@@ -7,7 +7,7 @@ psycopg[binary]==3.2.3
 pgvector==0.3.6
 PyMuPDF==1.25.2
 reportlab==4.2.5
-sentence-transformers==3.3.1
 httpx==0.28.1
 numpy==2.2.1
 pytest==8.3.4
+yt-dlp[default]==2026.12.12

@@ -3,7 +3,8 @@ import logging
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import AsyncGenerator
+from typing import AsyncGenerator, Literal
+from uuid import uuid4
 from fastapi import FastAPI, UploadFile, File, HTTPException, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
@@ -11,13 +12,14 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from .config import settings
+from .config import save_selected_model, settings
 from .db import init_db, SessionLocal
 from .models import Document, Job
-from .jobs import enqueue, mark_interrupted_jobs_failed
-from .services.ollama import is_available as is_ollama_available
+from .jobs import enqueue, mark_interrupted_jobs_failed, reindex_completed_documents
+from .services.ollama import is_available as is_ollama_available, list_available_models
 from .services.embeddings import is_available as is_embeddings_available
 from .services.rag import answer_question
+from .services.youtube import get_youtube_job, start_youtube_job
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +45,20 @@ class HealthResponse(BaseModel):
     model: str
     ollama_online: bool
     embeddings_ready: bool
+
+
+class LocalModel(BaseModel):
+    name: str
+    size: int | None = None
+
+
+class LocalModelsResponse(BaseModel):
+    current_model: str
+    models: list[LocalModel]
+
+
+class ModelSelectionRequest(BaseModel):
+    model: str = Field(..., min_length=1, max_length=200)
 
 
 class UploadResponse(BaseModel):
@@ -84,9 +100,35 @@ class DocumentDetail(BaseModel):
     created_at: datetime
 
 
+class ChatTurn(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(..., max_length=4000)
+
+
 class QuestionRequest(BaseModel):
     question: str = Field(..., min_length=1)
     document_id: str | None = None
+    history: list[ChatTurn] = Field(default_factory=list)
+
+
+class YouTubeRequest(BaseModel):
+    url: str = Field(..., min_length=8, max_length=2048)
+
+
+class YouTubeJobResponse(BaseModel):
+    job_id: str
+    status: str
+    progress: int
+    message: str
+    title: str | None = None
+    video_id: str | None = None
+    duration: int | None = None
+    caption_language: str | None = None
+    transcript_chars: int | None = None
+    transcript_words: int | None = None
+    summary_words: int | None = None
+    compression_factor: float | None = None
+    summary: str | None = None
 
 
 class SourceCitation(BaseModel):
@@ -116,6 +158,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     logger.info("Initializing Lumen Study backend...")
     init_db()
     mark_interrupted_jobs_failed()
+    reindex_completed_documents()
     logger.info("Lumen Study ready.")
     yield
 
@@ -139,6 +182,35 @@ app.add_middleware(
 # ---------------------------------------------------------------------------
 # API Routes
 # ---------------------------------------------------------------------------
+@app.get("/api/models", response_model=LocalModelsResponse)
+def get_local_models() -> LocalModelsResponse:
+    """Return installed Ollama models that support text generation."""
+    try:
+        models = list_available_models()
+    except Exception as exc:
+        logger.warning("Could not list local Ollama models: %s", exc)
+        raise HTTPException(status_code=503, detail="Could not reach the local Ollama model service.") from exc
+    return LocalModelsResponse(current_model=settings.ollama_model, models=models)
+
+
+@app.put("/api/models/active", response_model=LocalModelsResponse)
+def select_local_model(payload: ModelSelectionRequest) -> LocalModelsResponse:
+    """Switch to an installed text-generation model and save that choice locally."""
+    try:
+        models = list_available_models()
+    except Exception as exc:
+        logger.warning("Could not validate local Ollama model selection: %s", exc)
+        raise HTTPException(status_code=503, detail="Could not reach the local Ollama model service.") from exc
+    if not any(model["name"] == payload.model for model in models):
+        raise HTTPException(status_code=400, detail="That model is not installed or cannot generate text.")
+    try:
+        save_selected_model(payload.model)
+    except OSError as exc:
+        logger.exception("Could not save local model selection")
+        raise HTTPException(status_code=500, detail="Could not save the model selection locally.") from exc
+    return LocalModelsResponse(current_model=settings.ollama_model, models=models)
+
+
 @app.get("/api/health", response_model=HealthResponse)
 def health() -> HealthResponse:
     """Check system health and readiness of local Ollama and embedding services."""
@@ -162,7 +234,7 @@ async def upload(file: UploadFile = File(...)) -> UploadResponse:
     db = SessionLocal()
     try:
         safe_name = Path(file.filename).name
-        target_path = settings.data_dir / "uploads" / safe_name
+        target_path = settings.data_dir / "uploads" / f"{uuid4().hex}-{safe_name}"
         target_path.parent.mkdir(parents=True, exist_ok=True)
         content = await file.read()
         target_path.write_bytes(content)
@@ -296,7 +368,26 @@ def ask(payload: QuestionRequest) -> AskResponse:
             db=db,
             question=payload.question,
             document_id=payload.document_id,
+            history=[turn.model_dump() for turn in payload.history],
         )
         return AskResponse(**result)
     finally:
         db.close()
+
+
+@app.post("/api/youtube", response_model=YouTubeJobResponse, status_code=202)
+def summarize_youtube(payload: YouTubeRequest) -> YouTubeJobResponse:
+    """Download captions only and summarize a YouTube lecture in the background."""
+    try:
+        return YouTubeJobResponse(**start_youtube_job(payload.url))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/youtube/{job_id}", response_model=YouTubeJobResponse)
+def get_youtube_summary_job(job_id: str) -> YouTubeJobResponse:
+    """Read progress or the completed summary for a YouTube lecture."""
+    job = get_youtube_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="YouTube lecture job not found.")
+    return YouTubeJobResponse(**job)

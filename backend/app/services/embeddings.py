@@ -1,57 +1,71 @@
-"""Local embedding generation service using Sentence Transformers."""
+"""Local embedding generation service backed by Ollama's embedding API."""
 import json
 import logging
 from typing import Any, cast
+import httpx
 import numpy as np
 from ..config import settings
 
 logger = logging.getLogger(__name__)
 
-_model_instance: Any = None
-
-
-def get_model() -> Any:
-    """Lazy load SentenceTransformer model on first invocation."""
-    global _model_instance
-    if _model_instance is None:
-        logger.info("Loading local embedding model: %s", settings.embedding_model)
-        from sentence_transformers import SentenceTransformer
-        _model_instance = SentenceTransformer(settings.embedding_model)
-    return _model_instance
+def _embed_batch(texts: list[str]) -> np.ndarray[Any, Any]:
+    """Request vectors from the configured local Ollama embedding model."""
+    response = httpx.post(
+        f"{settings.ollama_host.rstrip('/')}/api/embed",
+        json={"model": settings.embedding_model, "input": texts},
+        timeout=120.0,
+    )
+    response.raise_for_status()
+    payload = response.json()
+    vectors = payload.get("embeddings")
+    if not isinstance(vectors, list) or len(vectors) != len(texts):
+        raise RuntimeError("Ollama returned an unexpected embedding response.")
+    array = np.asarray(vectors, dtype=np.float32)
+    if array.ndim != 2 or array.shape[0] != len(texts):
+        raise RuntimeError("Ollama returned embeddings with an invalid shape.")
+    norms = np.linalg.norm(array, axis=1, keepdims=True)
+    if np.any(norms == 0):
+        raise RuntimeError("Ollama returned an empty embedding vector.")
+    return np.asarray(array / norms, dtype=np.float32)
 
 
 def is_available() -> bool:
-    """Check if embedding dependencies are available without loading model immediately."""
+    """Check that the Ollama embedding model is installed and can return a vector."""
     try:
-        import sentence_transformers  # noqa: F401
-        return True
-    except ImportError:
+        tags_response = httpx.get(f"{settings.ollama_host.rstrip('/')}/api/tags", timeout=3.0)
+        tags_response.raise_for_status()
+        models = tags_response.json().get("models", [])
+        configured_name = settings.embedding_model.split(":", maxsplit=1)[0].lower()
+        installed = any(
+            str(model.get("name", model.get("model", ""))).split(":", maxsplit=1)[0].lower() == configured_name
+            for model in models
+        )
+        if not installed:
+            return False
+        return len(_embed_batch(["embedding readiness check"])[0]) > 0
+    except (httpx.HTTPError, ValueError, RuntimeError, KeyError, TypeError) as exc:
+        logger.warning("Local Ollama embedding model is unavailable: %s", exc)
         return False
 
 
 def embed(texts: list[str], batch_size: int = 32) -> np.ndarray[Any, Any]:
     """
-    Generate normalized 384-dimensional embeddings for a batch of texts.
-    Returns a 2D numpy array of shape (len(texts), 384).
+    Generate normalized embeddings through Ollama's local API.
+    Returns one vector for each input text.
     """
     if not texts:
         return np.empty((0, 384), dtype=np.float32)
 
-    model = get_model()
-    embeddings = model.encode(
-        texts,
-        batch_size=batch_size,
-        normalize_embeddings=True,
-        show_progress_bar=False,
-    )
-    arr = np.asarray(embeddings, dtype=np.float32)
-    return cast(np.ndarray[Any, Any], arr)
+    if batch_size < 1:
+        raise ValueError("batch_size must be a positive integer")
+    batches = [_embed_batch(texts[index : index + batch_size]) for index in range(0, len(texts), batch_size)]
+    return np.concatenate(batches, axis=0)
 
 
 def embed_one(text: str) -> list[float]:
     """Generate normalized embedding for a single text string."""
     arr = embed([text])
-    return cast(list[float], arr[0].tolist())
+    return arr[0].tolist()
 
 
 def vector_to_json(vector: list[float] | np.ndarray[Any, Any]) -> str:

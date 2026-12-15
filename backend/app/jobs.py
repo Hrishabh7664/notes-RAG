@@ -69,6 +69,49 @@ def mark_interrupted_jobs_failed() -> None:
         db.close()
 
 
+def reindex_completed_documents() -> None:
+    """Queue completed documents that have not yet received vector embeddings."""
+    db = SessionLocal()
+    try:
+        document_ids = list(
+            db.scalars(
+                select(Chunk.document_id)
+                .join(Document, Document.id == Chunk.document_id)
+                .where(Document.status == "complete", Chunk.embedding_json.is_(None))
+                .distinct()
+            ).all()
+        )
+    finally:
+        db.close()
+
+    for document_id in document_ids:
+        pool.submit(_reindex_document, document_id)
+
+
+def _reindex_document(document_id: str) -> None:
+    """Index a completed document without changing its note-generation status."""
+    db = SessionLocal()
+    try:
+        document = db.get(Document, document_id)
+        if not document:
+            return
+        index_document(db, document_id)
+        if document.warning and "Search index unavailable:" in document.warning:
+            remaining_warnings = [
+                warning.strip()
+                for warning in document.warning.split("|")
+                if "Search index unavailable:" not in warning
+            ]
+            document.warning = " | ".join(remaining_warnings) or None
+            db.commit()
+        logger.info("Rebuilt the vector index for document %s", document_id)
+    except Exception as exc:
+        logger.warning("Could not rebuild the vector index for document %s: %s", document_id, exc)
+        db.rollback()
+    finally:
+        db.close()
+
+
 def run(document_id: str, job_id: str) -> None:
     """
     Execute full study notes generation pipeline:

@@ -8,6 +8,56 @@ import httpx
 from ..config import settings
 
 logger = logging.getLogger(__name__)
+_WORD_PATTERN = re.compile(r"\b[\w]+(?:['’][\w]+)*\b", re.UNICODE)
+
+
+def word_count(text: str) -> int:
+    """Count words consistently for summary compression targets."""
+    return len(_WORD_PATTERN.findall(text))
+
+
+def limit_words(text: str, maximum: int) -> str:
+    """Keep a response within a hard word limit and end it at a clean boundary."""
+    if maximum <= 0:
+        return ""
+    spans = list(_WORD_PATTERN.finditer(text))
+    if len(spans) <= maximum:
+        return text.strip()
+    cutoff = spans[max(1, maximum) - 1].end()
+    prefix = text[:cutoff]
+    boundary = max(prefix.rfind("\n"), prefix.rfind(". "), prefix.rfind("? "), prefix.rfind("! "))
+    if boundary >= cutoff * 0.82:
+        cutoff = boundary + (1 if prefix[boundary] == "\n" else 1)
+    return text[:cutoff].rstrip(" \t\r\n.,;:-") + "…"
+
+
+def generate_with_word_limit(
+    source: str,
+    maximum_words: int,
+    instructions: str,
+    system: str,
+) -> str:
+    """Summarize source text to a word budget, then enforce the budget locally."""
+    budget = max(1, maximum_words)
+    raw = generate(
+        prompt=(
+            f"{instructions}\n\nThe complete response must contain no more than {budget} words. "
+            f"Preserve the most useful information and do not add facts.\n\nSOURCE:\n{source}"
+        ),
+        system=system,
+    ).strip()
+    if word_count(raw) > budget:
+        try:
+            raw = generate(
+                prompt=(
+                    f"Rewrite the following content in no more than {budget} words. Preserve its key facts and "
+                    f"any citations or timestamps. Return only the shortened content.\n\nCONTENT:\n{raw}"
+                ),
+                system=system,
+            ).strip()
+        except Exception as exc:
+            logger.warning("Could not run the summary length pass; enforcing the limit locally: %s", exc)
+    return limit_words(raw, budget)
 
 
 def is_available() -> bool:
@@ -17,6 +67,38 @@ def is_available() -> bool:
         return bool(response.status_code == 200)
     except (httpx.RequestError, Exception):
         return False
+
+
+def list_available_models() -> list[dict[str, Any]]:
+    """List installed Ollama models that can generate text, excluding embedding-only models."""
+    base_url = settings.ollama_host.rstrip("/")
+    tags_response = httpx.get(f"{base_url}/api/tags", timeout=5.0)
+    tags_response.raise_for_status()
+    tags = tags_response.json().get("models", [])
+    available: list[dict[str, Any]] = []
+    for tag in tags:
+        name = str(tag.get("name", tag.get("model", ""))).strip()
+        if not name:
+            continue
+        try:
+            show_response = httpx.post(
+                f"{base_url}/api/show",
+                json={"model": name},
+                timeout=5.0,
+            )
+            show_response.raise_for_status()
+            show = show_response.json()
+            capabilities = show.get("capabilities")
+            if isinstance(capabilities, list):
+                can_generate = any(capability in {"completion", "chat"} for capability in capabilities)
+            else:
+                details = show.get("details", {})
+                can_generate = str(details.get("family", "")).lower() != "bert"
+            if can_generate:
+                available.append({"name": name, "size": tag.get("size")})
+        except (httpx.HTTPError, ValueError, TypeError) as exc:
+            logger.warning("Could not inspect local Ollama model %s: %s", name, exc)
+    return available
 
 
 def generate(prompt: str, system: str | None = None) -> str:
@@ -64,11 +146,72 @@ def generate(prompt: str, system: str | None = None) -> str:
     raise RuntimeError("Failed to generate response from Ollama")
 
 
+def _parse_study_notes(raw_output: str) -> dict[str, Any] | None:
+    """Parse the structured note response, including optional Markdown fences."""
+    cleaned = raw_output.strip()
+    match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, re.DOTALL)
+    if match:
+        cleaned = match.group(1).strip()
+    elif "{" in cleaned and "}" in cleaned:
+        cleaned = cleaned[cleaned.find("{") : cleaned.rfind("}") + 1]
+    try:
+        parsed: Any = json.loads(cleaned)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+
+    def string_list(value: Any) -> list[str]:
+        values = value if isinstance(value, list) else [value] if isinstance(value, str) else []
+        return [str(item).strip() for item in values if str(item).strip()]
+
+    return {
+        "summary": str(parsed.get("summary", "")).strip() or raw_output,
+        "definitions": string_list(parsed.get("definitions")),
+        "formulas": string_list(parsed.get("formulas")),
+        "terminology": string_list(parsed.get("terminology")),
+        "examples": string_list(parsed.get("examples")),
+        "exam_tips": string_list(parsed.get("exam_tips")),
+    }
+
+
+def _notes_word_count(notes: dict[str, Any]) -> int:
+    return sum(
+        word_count(item) if isinstance(item, str) else sum(word_count(str(value)) for value in item)
+        for item in notes.values()
+        if isinstance(item, (str, list))
+    )
+
+
+def _fit_study_notes(notes: dict[str, Any], maximum: int) -> dict[str, Any]:
+    """Trim note fields in priority order while keeping the structured schema valid."""
+    remaining = max(1, maximum)
+    fitted: dict[str, Any] = {}
+    for key in ("summary", "definitions", "formulas", "terminology", "examples", "exam_tips"):
+        value = notes.get(key, "" if key == "summary" else [])
+        if isinstance(value, str):
+            kept = "" if remaining <= 0 else (
+                limit_words(value, remaining) if word_count(value) > remaining else value.strip()
+            )
+            fitted[key] = kept
+            remaining -= word_count(kept)
+        else:
+            kept_values: list[str] = []
+            for entry in value if isinstance(value, list) else []:
+                if remaining <= 0:
+                    break
+                item = str(entry).strip()
+                kept = limit_words(item, remaining) if word_count(item) > remaining else item
+                if kept:
+                    kept_values.append(kept)
+                    remaining -= word_count(kept)
+            fitted[key] = kept_values
+    return fitted
+
+
 def summarize_chunk(text: str) -> dict[str, Any]:
-    """
-    Generate structured academic notes from chunk text using strict JSON format.
-    Falls back gracefully to raw summary if JSON parsing fails.
-    """
+    """Generate structured study notes capped at one quarter of the source words."""
+    budget = max(1, word_count(text) // 4)
     system_prompt = (
         "You are a careful academic editor. Extract high-yield study material from the SOURCE text. "
         "Your response must be ONLY a valid JSON object matching this schema:\n"
@@ -80,49 +223,26 @@ def summarize_chunk(text: str) -> dict[str, Any]:
         '  "examples": ["Illustrative example or application"],\n'
         '  "exam_tips": ["Crucial distinction, pitfall, or exam reminder"]\n'
         "}\n"
+        f"The combined word count across every field must not exceed {budget} words. "
         "Do not invent information. If a category is absent, provide an empty list. Output strict JSON only."
     )
 
-    prompt = f"SOURCE TEXT:\n{text}\n\nProduce structured JSON study notes:"
-
+    prompt = f"SOURCE TEXT:\n{text}\n\nProduce concise structured JSON study notes:"
     try:
         raw_output = generate(prompt=prompt, system=system_prompt)
     except Exception as exc:
         logger.warning("Local Ollama inference failed during chunk summarization: %s", exc)
-        return {
-            "summary": text[:400] + ("..." if len(text) > 400 else ""),
+        fallback = {
+            "summary": text,
             "definitions": [],
             "formulas": [],
             "terminology": [],
             "examples": [],
             "exam_tips": [],
         }
+        return _fit_study_notes(fallback, budget)
 
-    # Extract JSON from response, handling potential markdown code fence wrappers
-    cleaned_json = raw_output.strip()
-    match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned_json, re.DOTALL)
-    if match:
-        cleaned_json = match.group(1).strip()
-    elif "{" in cleaned_json and "}" in cleaned_json:
-        start_idx = cleaned_json.find("{")
-        end_idx = cleaned_json.rfind("}")
-        cleaned_json = cleaned_json[start_idx : end_idx + 1]
-
-    try:
-        parsed: Any = json.loads(cleaned_json)
-        if isinstance(parsed, dict):
-            return {
-                "summary": str(parsed.get("summary", "")).strip() or raw_output[:400],
-                "definitions": list(parsed.get("definitions") or []),
-                "formulas": list(parsed.get("formulas") or []),
-                "terminology": list(parsed.get("terminology") or []),
-                "examples": list(parsed.get("examples") or []),
-                "exam_tips": list(parsed.get("exam_tips") or []),
-            }
-    except Exception as exc:
-        logger.warning("Failed to parse JSON response from Ollama: %s. Using raw summary fallback.", exc)
-
-    return {
+    notes = _parse_study_notes(raw_output) or {
         "summary": raw_output,
         "definitions": [],
         "formulas": [],
@@ -130,3 +250,17 @@ def summarize_chunk(text: str) -> dict[str, Any]:
         "examples": [],
         "exam_tips": [],
     }
+    if _notes_word_count(notes) > budget:
+        try:
+            shorter = generate(
+                prompt=(
+                    f"Condense the source into this exact JSON study-note schema: {json.dumps(notes)}\n"
+                    f"Use no more than {budget} words across all fields. Keep only the highest-value facts. "
+                    f"Do not add information beyond this SOURCE:\n{text}"
+                ),
+                system=system_prompt,
+            )
+            notes = _parse_study_notes(shorter) or notes
+        except Exception as exc:
+            logger.warning("Could not run the note compression pass; enforcing the word cap locally: %s", exc)
+    return _fit_study_notes(notes, budget)

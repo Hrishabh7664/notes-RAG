@@ -1,4 +1,5 @@
 """Configuration settings for Lumen Study."""
+import json
 import logging
 from pathlib import Path
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -11,7 +12,7 @@ class Settings(BaseSettings):
     database_url: str = "sqlite:///./study_materials.db"
     ollama_host: str = "http://localhost:11434"
     ollama_model: str = "qwen2.5:3b"
-    embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
+    embedding_model: str = "all-minilm"
     chunk_size: int = 1800
     chunk_overlap: int = 250
     rag_top_k: int = 6
@@ -45,6 +46,36 @@ class Settings(BaseSettings):
 
 settings = Settings()
 settings.prepare()
+_MODEL_SETTINGS_PATH = settings.data_dir / "model_settings.json"
+
+
+def load_selected_model() -> None:
+    """Restore the model selected in the local UI, if one has been saved."""
+    try:
+        selection = json.loads(_MODEL_SETTINGS_PATH.read_text(encoding="utf-8"))
+        model_name = selection.get("ollama_model") if isinstance(selection, dict) else None
+        if isinstance(model_name, str) and model_name.strip():
+            settings.ollama_model = model_name.strip()
+    except FileNotFoundError:
+        pass
+    except (OSError, json.JSONDecodeError, TypeError) as exc:
+        logger.warning("Could not load the saved local model selection: %s", exc)
+
+
+def save_selected_model(model_name: str) -> None:
+    """Persist a model selection in the ignored local data directory."""
+    temporary_path = _MODEL_SETTINGS_PATH.with_suffix(".tmp")
+    temporary_path.write_text(
+        json.dumps({"ollama_model": model_name}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    temporary_path.replace(_MODEL_SETTINGS_PATH)
+    settings.ollama_model = model_name
+    global OLLAMA_MODEL
+    OLLAMA_MODEL = model_name
+
+
+load_selected_model()
 
 # Module-level uppercase exports matching requirements
 OLLAMA_HOST = settings.ollama_host
