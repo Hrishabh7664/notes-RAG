@@ -5,8 +5,11 @@ import html
 import logging
 import re
 import shutil
+import subprocess
 import threading
 import uuid
+import json
+import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -21,8 +24,8 @@ _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="youtube-summar
 _jobs: dict[str, dict[str, Any]] = {}
 _jobs_lock = threading.Lock()
 _TIMESTAMP = re.compile(
-    r"(?P<start>(?:\d{2}:)?\d{2}:\d{2}\.\d{3})\s+-->\s+"
-    r"(?P<end>(?:\d{2}:)?\d{2}:\d{2}\.\d{3})"
+    r"(?P<start>(?:\d{2}:)?\d{2}:\d{2}(?:[.,]\d+)?)\s+-->\s+"
+    r"(?P<end>(?:\d{2}:)?\d{2}:\d{2}(?:[.,]\d+)?)"
 )
 _TAG = re.compile(r"<[^>]+>")
 
@@ -44,6 +47,7 @@ def _validate_youtube_url(url: str) -> str:
 
 
 def _parse_time(value: str) -> float:
+    value = value.replace(",", ".")
     parts = value.split(":")
     if len(parts) == 2:
         minutes, seconds = parts
@@ -89,6 +93,105 @@ def _read_vtt(path: Path) -> list[dict[str, Any]]:
     return cues
 
 
+def _read_json3(path: Path) -> list[dict[str, Any]]:
+    """Read YouTube's JSON3 caption format as timestamped cues."""
+    payload = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    cues: list[dict[str, Any]] = []
+    for event in payload.get("events", []):
+        text = "".join(str(part.get("utf8", "")) for part in event.get("segs", [])).strip()
+        if not text:
+            continue
+        start_ms = int(event.get("tStartMs", 0))
+        duration_ms = int(event.get("dDurationMs", 0))
+        cues.append({"start": start_ms / 1000, "end": (start_ms + duration_ms) / 1000, "text": text})
+    return cues
+
+
+def _read_xml_captions(path: Path) -> list[dict[str, Any]]:
+    """Read yt-dlp's srv3/TTML XML subtitle fallbacks."""
+    root = ET.fromstring(path.read_text(encoding="utf-8", errors="replace"))
+    cues: list[dict[str, Any]] = []
+    for node in root.iter():
+        if node.tag.rsplit("}", 1)[-1] not in {"text", "p"}:
+            continue
+        raw_text = "".join(node.itertext()).strip()
+        text = html.unescape(_TAG.sub(" ", raw_text)).strip()
+        if not text:
+            continue
+        start_value = node.get("start") or node.get("begin")
+        end_value = node.get("end")
+        duration_value = node.get("dur")
+        if not start_value:
+            continue
+        try:
+            start = _parse_time(start_value) if ":" in start_value else float(start_value)
+            if end_value:
+                end = _parse_time(end_value) if ":" in end_value else float(end_value)
+            else:
+                duration = _parse_time(duration_value) if duration_value and ":" in duration_value else float(duration_value or 0)
+                end = start + duration
+        except ValueError:
+            continue
+        cues.append({"start": start, "end": end, "text": text})
+    return cues
+
+
+def _read_caption_file(path: Path) -> list[dict[str, Any]]:
+    """Read common subtitle formats returned by yt-dlp."""
+    if path.suffix.lower() == ".vtt":
+        return _read_vtt(path)
+    if path.suffix.lower() == ".json3":
+        return _read_json3(path)
+    if path.suffix.lower() in {".srv3", ".ttml", ".xml"}:
+        return _read_xml_captions(path)
+    if path.suffix.lower() == ".srt":
+        return _read_vtt(path)
+    return []
+
+
+def _javascript_runtime_options() -> dict[str, Any]:
+    """Select a supported local runtime for YouTube's JS challenge solver."""
+    for runtime, minimum, pattern in (
+        ("deno", (2, 3), re.compile(r"deno\s+(\d+)\.(\d+)", re.IGNORECASE)),
+        ("node", (22, 0), re.compile(r"v?(\d+)\.(\d+)", re.IGNORECASE)),
+    ):
+        executable = shutil.which(runtime)
+        if not executable:
+            continue
+        try:
+            result = subprocess.run([executable, "--version"], capture_output=True, text=True, timeout=4, check=False)
+            match = pattern.search(result.stdout or result.stderr)
+            if result.returncode == 0 and match and tuple(map(int, match.groups())) >= minimum:
+                return {"js_runtimes": {runtime: {"path": executable}}}
+        except (OSError, subprocess.SubprocessError):
+            continue
+    raise RuntimeError(
+        "YouTube caption downloads require Deno 2.3+ or Node.js 22+. Install or update one, then restart Lumen."
+    )
+
+
+def _caption_file_priority(path: Path) -> tuple[int, int, str]:
+    """Prefer original English captions and reliable text formats."""
+    suffix = path.suffix.lower()
+    stem_parts = path.stem.lower().split(".")
+    language = stem_parts[-1] if len(stem_parts) > 1 else ""
+    language_priority = 0 if language == "en-orig" else 1 if language == "en" else 2
+    format_priority = {".vtt": 0, ".json3": 1, ".srv3": 2, ".ttml": 3, ".xml": 4, ".srt": 5}.get(suffix, 9)
+    return language_priority, format_priority, path.name
+
+
+class _YtDlpLogger:
+    """Forward yt-dlp diagnostics to the application's logger."""
+    def debug(self, message: str) -> None:
+        logger.debug("yt-dlp: %s", message)
+
+    def warning(self, message: str) -> None:
+        logger.warning("yt-dlp: %s", message)
+
+    def error(self, message: str) -> None:
+        logger.error("yt-dlp: %s", message)
+
+
 def _caption_segments(cues: list[dict[str, Any]]) -> list[dict[str, Any]]:
     segments: list[dict[str, Any]] = []
     current: list[dict[str, Any]] = []
@@ -125,15 +228,16 @@ def _summarize_job(job_id: str, url: str) -> None:
             "writesubtitles": True,
             "writeautomaticsub": True,
             "subtitleslangs": ["en.*", "en"],
-            "subtitlesformat": "vtt",
+            "subtitlesformat": "vtt/best",
             "outtmpl": str(work_dir / "%(id)s.%(ext)s"),
             "quiet": True,
-            "no_warnings": True,
+            "logger": _YtDlpLogger(),
+            # Python installs include yt-dlp-ejs through the [default] extra;
+            # this lets yt-dlp refresh the solver if its bundled copy is absent.
+            "remote_components": ["ejs:github"],
             "noplaylist": True,
         }
-        node_path = shutil.which("node")
-        if node_path:
-            options["js_runtimes"] = {"node": {"path": node_path}}
+        options.update(_javascript_runtime_options())
         _set_job(job_id, status="processing", progress=8, message="Downloading available captions")
         with YoutubeDL(options) as downloader:
             info = downloader.extract_info(url, download=True)
@@ -141,13 +245,22 @@ def _summarize_job(job_id: str, url: str) -> None:
                 raise ValueError("yt-dlp could not read this video.")
             info = downloader.sanitize_info(info)
 
-        subtitle_files = sorted(work_dir.glob("*.vtt"), key=lambda path: ("-orig" in path.stem, path.name))
+        supported_extensions = {".vtt", ".json3", ".srv3", ".ttml", ".xml", ".srt"}
+        subtitle_files = sorted(
+            (path for path in work_dir.iterdir() if path.is_file() and path.suffix.lower() in supported_extensions),
+            key=_caption_file_priority,
+        )
         if not subtitle_files:
-            raise ValueError("No English captions are available for this video.")
+            raise ValueError(
+                "yt-dlp could not download English captions. The video may have captions disabled, "
+                "be private or age-restricted, or YouTube may be rate-limiting this connection."
+            )
         transcript_path = subtitle_files[0]
-        cues = _read_vtt(transcript_path)
+        cues = _read_caption_file(transcript_path)
         if not cues:
-            raise ValueError("The downloaded captions did not contain readable transcript text.")
+            raise ValueError(
+                f"yt-dlp saved captions as {transcript_path.suffix}, but Lumen could not parse that caption file."
+            )
 
         segments = _caption_segments(cues)
         segment_notes: list[str] = []
