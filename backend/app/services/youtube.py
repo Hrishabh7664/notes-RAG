@@ -218,7 +218,15 @@ def _set_job(job_id: str, **changes: Any) -> None:
 
 def _summarize_job(job_id: str, url: str) -> None:
     try:
-        from yt_dlp import YoutubeDL
+        try:
+            from yt_dlp import YoutubeDL
+        except ModuleNotFoundError as exc:
+            if exc.name == "yt_dlp":
+                raise RuntimeError(
+                    "yt-dlp is missing from the backend's active Python environment. "
+                    "Install backend/requirements.txt in that environment, then restart the backend."
+                ) from exc
+            raise
 
         url = _validate_youtube_url(url)
         work_dir = settings.data_dir / "youtube" / job_id
